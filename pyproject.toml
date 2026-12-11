@@ -1,0 +1,45 @@
+[project]
+name = "ticketrouter"
+version = "0.1.0"
+description = "Offline-first synthetic support ticket NLP/LLM classification & routing pipeline"
+requires-python = ">=3.11"
+dependencies = [
+    "scikit-learn==1.10.0",
+    "pandas==3.1.2",
+    "numpy==2.5.5",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "fastapi==0.167.0",
+    "uvicorn[standard]==0.56.0",
+    "httpx==0.29.0",
+    "joblib==1.6.0",
+    "typer==0.29.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.7",
+]
+
+[project.scripts]
+ticketrouter = "ticketrouter.cli:app"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008", "E501"]
+
+[tool.coverage.run]
+source = ["ticketrouter"]
+omit = ["tests/*"]
