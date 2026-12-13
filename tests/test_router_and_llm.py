@@ -22,7 +22,7 @@ from ticketrouter.router import route_ticket
 def trained_bundle() -> dict:
     tickets, _ = generate_synthetic_dataset(seed=42, tickets_per_template=8)
     split = split_by_group(tickets, seed=42)
-    return train_models(split, seed=42)
+    return train_models(split, seed=42, feature_mode="word")
 
 
 def test_security_incident_always_escalates(trained_bundle: dict) -> None:

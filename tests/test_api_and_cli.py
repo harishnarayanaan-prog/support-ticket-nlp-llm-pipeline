@@ -20,7 +20,7 @@ def saved_model_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     m_dir = tmp_path_factory.mktemp("models")
     tickets, _ = generate_synthetic_dataset(seed=42, tickets_per_template=6)
     split = split_by_group(tickets, seed=42)
-    bundle = train_models(split, seed=42)
+    bundle = train_models(split, seed=42, feature_mode="word")
     save_model_bundle(bundle, m_dir)
     return m_dir
 
@@ -101,7 +101,16 @@ def test_cli_commands_and_error_exits(tmp_path: Path) -> None:
 
     r_eval = runner.invoke(
         cli_app,
-        ["evaluate", "--seed", "42", "--model-dir", str(m_dir), "--hard-set", "data/hard_set.jsonl"],
+        [
+            "evaluate",
+            "--seed",
+            "42",
+            "--model-dir",
+            str(m_dir),
+            "--hard-set",
+            "data/hard_set_final.jsonl",
+            "--no-ablation",
+        ],
     )
     assert r_eval.exit_code == 0
     assert (m_dir / "evaluation_report.json").exists()
