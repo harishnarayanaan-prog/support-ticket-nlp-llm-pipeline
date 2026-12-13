@@ -27,9 +27,9 @@ python -m venv .venv
 $env:PYTHONPATH = "src"
 .\.venv\Scripts\python.exe -m ticketrouter.cli generate --seed 42
 .\.venv\Scripts\python.exe -m ticketrouter.cli train --seed 42
-.\.venv\Scripts\python.exe -m ticketrouter.cli evaluate --seed 42 --hard-set data/hard_set.jsonl
+.\.venv\Scripts\python.exe -m ticketrouter.cli evaluate --seed 42 --hard-set data/hard_set_final.jsonl
 .\.venv\Scripts\python.exe -m ticketrouter.cli classify "Charged twice on ORD-123456"
-.\.venv\Scripts\python.exe -m ticketrouter.cli route data\hard_set.jsonl
+.\.venv\Scripts\python.exe -m ticketrouter.cli route data\hard_set_final.jsonl
 ```
 
 ### FastAPI Server
