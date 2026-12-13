@@ -1,4 +1,4 @@
-"""Evaluation metrics, calibration (ECE), threshold curves, hard-set loading, and ablation."""
+"""Evaluation metrics, bootstrap 95% CIs, ECE before/after calibration, and ablation."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import confusion_matrix, f1_score, precision_recall_fscore_support
+from sklearn.pipeline import Pipeline
 
 from ticketrouter.generator import generate_synthetic_dataset
 from ticketrouter.models import (
@@ -15,7 +17,7 @@ from ticketrouter.models import (
     SyntheticTicket,
     TicketCategory,
 )
-from ticketrouter.pipeline import GroupSplitData, split_by_group, train_models
+from ticketrouter.pipeline import GroupSplitData, build_tfidf_union, split_by_group, train_models
 from ticketrouter.redaction import redact_pii
 
 
@@ -32,8 +34,57 @@ def compute_ece(probs: np.ndarray, y_true_idx: np.ndarray, n_bins: int = 10) -> 
         lo, hi = bin_edges[i], bin_edges[i + 1]
         mask = (confidences >= lo) & (confidences <= hi if i == n_bins - 1 else confidences < hi)
         if np.any(mask):
-            ece += (np.sum(mask) / n) * abs(float(np.mean(accuracies[mask])) - float(np.mean(confidences[mask])))
+            ece += (np.sum(mask) / n) * abs(
+                float(np.mean(accuracies[mask])) - float(np.mean(confidences[mask]))
+            )
     return round(float(ece), 4)
+
+
+def _fast_macro_f1_idx(yt_idx: np.ndarray, yp_idx: np.ndarray, n_classes: int) -> float:
+    """Fast exact macro-F1 over integer class indices [0..n_classes-1]."""
+    f1_sum = 0.0
+    for c in range(n_classes):
+        tp = int(np.sum((yt_idx == c) & (yp_idx == c)))
+        fp = int(np.sum((yt_idx != c) & (yp_idx == c)))
+        fn = int(np.sum((yt_idx == c) & (yp_idx != c)))
+        denom = 2 * tp + fp + fn
+        if denom > 0:
+            f1_sum += (2.0 * tp) / denom
+    return f1_sum / n_classes
+
+
+def _bootstrap_macro_f1_ci(
+    y_true: list[str],
+    y_pred: list[str],
+    labels: list[str],
+    groups: list[str] | None = None,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Compute 95% bootstrap CI for macro-F1 (by group if provided, else by ticket)."""
+    rng = np.random.default_rng(seed)
+    lbl_to_idx = {lbl: i for i, lbl in enumerate(labels)}
+    yt = np.array([lbl_to_idx[y] for y in y_true], dtype=np.int64)
+    yp = np.array([lbl_to_idx[y] for y in y_pred], dtype=np.int64)
+    n_classes = len(labels)
+    boot_scores: list[float] = []
+
+    if groups is not None and len(set(groups)) > 1:
+        grp_arr = np.array(groups)
+        uniq = np.unique(grp_arr)
+        grp_indices = [np.where(grp_arr == g)[0] for g in uniq]
+        for _ in range(n_boot):
+            chosen = rng.integers(0, len(grp_indices), size=len(grp_indices))
+            idx = np.concatenate([grp_indices[c] for c in chosen])
+            boot_scores.append(_fast_macro_f1_idx(yt[idx], yp[idx], n_classes))
+    else:
+        n = len(yt)
+        for _ in range(n_boot):
+            idx = rng.integers(0, n, size=n)
+            boot_scores.append(_fast_macro_f1_idx(yt[idx], yp[idx], n_classes))
+
+    lo, hi = np.percentile(boot_scores, [2.5, 97.5])
+    return (round(float(lo), 4), round(float(hi), 4))
 
 
 def evaluate_model_on_tickets(
@@ -41,6 +92,8 @@ def evaluate_model_on_tickets(
     model_name: str,
     tickets: list[SyntheticTicket],
     dataset_label: str,
+    bootstrap_by_group: bool = False,
+    uncalibrated_model: Any | None = None,
 ) -> EvaluationMetrics:
     """Evaluate a classifier on a list of tickets (redacting PII first)."""
     texts = [redact_pii(t.text).redacted_text for t in tickets]
@@ -49,7 +102,6 @@ def evaluate_model_on_tickets(
 
     probs = model.predict_proba(texts)
     model_classes = list(model.classes_)
-    # Align probability columns to canonical TicketCategory order
     aligned_probs = np.zeros((len(texts), len(labels)), dtype=np.float64)
     for col_idx, lbl in enumerate(labels):
         if lbl in model_classes:
@@ -59,9 +111,16 @@ def evaluate_model_on_tickets(
     y_pred = [labels[i] for i in y_pred_idx]
     y_true_idx = np.array([labels.index(y) for y in y_true])
 
-    macro_f1 = round(float(f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0)), 4)
+    macro_f1 = round(
+        float(f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0)), 4
+    )
+    ci95 = _bootstrap_macro_f1_ci(
+        y_true,
+        y_pred,
+        labels,
+        groups=[t.group_id for t in tickets] if bootstrap_by_group else None,
+    )
 
-    # Top-2 accuracy
     top2_indices = np.argsort(aligned_probs, axis=1)[:, -2:]
     top2_acc = round(
         float(np.mean([y_true_idx[i] in top2_indices[i] for i in range(len(tickets))])),
@@ -69,6 +128,15 @@ def evaluate_model_on_tickets(
     )
 
     ece = compute_ece(aligned_probs, y_true_idx)
+    ece_before: float | None = None
+    if uncalibrated_model is not None:
+        raw_probs = uncalibrated_model.predict_proba(texts)
+        raw_classes = list(uncalibrated_model.classes_)
+        aligned_raw = np.zeros((len(texts), len(labels)), dtype=np.float64)
+        for col_idx, lbl in enumerate(labels):
+            if lbl in raw_classes:
+                aligned_raw[:, col_idx] = raw_probs[:, raw_classes.index(lbl)]
+        ece_before = compute_ece(aligned_raw, y_true_idx)
 
     prec, rec, f1_arr, _ = precision_recall_fscore_support(
         y_true, y_pred, labels=labels, zero_division=0
@@ -97,8 +165,10 @@ def evaluate_model_on_tickets(
         dataset_label=dataset_label,
         num_samples=len(tickets),
         macro_f1=macro_f1,
+        macro_f1_ci95=ci95,
         top2_accuracy=top2_acc,
         ece=ece,
+        ece_before_calibration=ece_before,
         per_class=per_class,
         confusion_matrix=cm,
         labels=labels,
@@ -107,7 +177,7 @@ def evaluate_model_on_tickets(
 
 
 def load_hard_set(path: Path) -> list[SyntheticTicket]:
-    """Load author-written synthetic hard_set.jsonl tickets."""
+    """Load author-written synthetic hard_set JSONL tickets."""
     tickets: list[SyntheticTicket] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip():
@@ -116,29 +186,24 @@ def load_hard_set(path: Path) -> list[SyntheticTicket]:
 
 
 def run_ablation(split: GroupSplitData, seed: int = 42) -> dict[str, Any]:
-    """Run word-only vs char-only vs word+char and unredacted vs redacted ablations."""
+    """Run word-only vs char-only vs both and unredacted vs redacted ablations."""
     results: dict[str, Any] = {}
-    for mode in ("word", "char", "word_char"):
+    for mode in ("word", "char", "both"):
         bundle = train_models(split, seed=seed, feature_mode=mode)
         sel = bundle["selected_model_name"]
         metrics = evaluate_model_on_tickets(
-            bundle["models"][sel], sel, split.test, f"ablation_{mode}"
+            bundle["models"][sel], sel, split.test, f"ablation_{mode}", bootstrap_by_group=True
         )
         results[f"features_{mode}_macro_f1"] = metrics.macro_f1
 
-    # Redaction effect check (unredacted train/test vs redacted train/test)
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.pipeline import Pipeline
-
-    from ticketrouter.pipeline import build_tfidf_union
-
     raw_pipe = Pipeline(
         [
-            ("features", build_tfidf_union("word_char")),
-            ("clf", LogisticRegression(C=2.0, max_iter=1000, random_state=seed)),
+            ("features", build_tfidf_union("both")),
+            ("clf", LogisticRegression(C=1.0, max_iter=1000, random_state=seed)),
         ]
     )
-    raw_pipe.fit([t.text for t in split.train], [t.category.value for t in split.train])
+    tv_items = split.train + split.val
+    raw_pipe.fit([t.text for t in tv_items], [t.category.value for t in tv_items])
     raw_preds = raw_pipe.predict([t.text for t in split.test])
     labels = [c.value for c in TicketCategory]
     raw_f1 = round(
@@ -154,13 +219,14 @@ def run_ablation(split: GroupSplitData, seed: int = 42) -> dict[str, Any]:
         4,
     )
     results["unredacted_logreg_macro_f1"] = raw_f1
-    results["redacted_logreg_macro_f1"] = results["features_word_char_macro_f1"]
+    results["redacted_selected_macro_f1"] = results["features_both_macro_f1"]
     return results
 
 
 def run_full_evaluation(
     seed: int = 42,
     hard_set_path: Path | None = None,
+    include_ablation: bool = True,
 ) -> tuple[dict[str, Any], EvaluationReport]:
     """Generate synthetic dataset, train models, evaluate held-out & hard set."""
     tickets, _ = generate_synthetic_dataset(seed=seed)
@@ -168,7 +234,14 @@ def run_full_evaluation(
     bundle = train_models(split, seed=seed)
 
     held_out_results = [
-        evaluate_model_on_tickets(mdl, name, split.test, "held_out_synthetic_templates")
+        evaluate_model_on_tickets(
+            mdl,
+            name,
+            split.test,
+            "held_out_synthetic_templates",
+            bootstrap_by_group=True,
+            uncalibrated_model=bundle["uncalibrated_logreg"] if name == "tfidf_logreg" else None,
+        )
         for name, mdl in bundle["models"].items()
     ]
 
@@ -182,10 +255,14 @@ def run_full_evaluation(
                     name,
                     hard_tickets,
                     "author-written synthetic; not independent real-world data",
+                    bootstrap_by_group=False,
+                    uncalibrated_model=(
+                        bundle["uncalibrated_logreg"] if name == "tfidf_logreg" else None
+                    ),
                 )
             )
 
-    ablation = run_ablation(split, seed=seed)
+    ablation = run_ablation(split, seed=seed) if include_ablation else {}
     report = EvaluationReport(
         seed=seed,
         selected_model=bundle["selected_model_name"],

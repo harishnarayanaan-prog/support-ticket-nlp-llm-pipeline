@@ -131,8 +131,10 @@ class EvaluationMetrics(BaseModel):
     dataset_label: str
     num_samples: int
     macro_f1: float
+    macro_f1_ci95: tuple[float, float] | None = None
     top2_accuracy: float
     ece: float
+    ece_before_calibration: float | None = None
     per_class: dict[str, dict[str, float]]
     confusion_matrix: list[list[int]]
     labels: list[str]

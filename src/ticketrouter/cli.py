@@ -67,12 +67,15 @@ def train(
 def evaluate(
     seed: int = typer.Option(42, help="Random seed."),
     model_dir: Path | None = typer.Option(None, help="Directory to save evaluation_report.json."),
-    hard_set: Path = typer.Option(Path("data/hard_set.jsonl"), help="Path to hard_set.jsonl."),
+    hard_set: Path = typer.Option(
+        Path("data/hard_set_final.jsonl"), help="Path to hard_set JSONL."
+    ),
+    ablation: bool = typer.Option(True, help="Run feature and redaction ablations."),
 ) -> None:
     """Evaluate all baselines & models on held-out templates and hard_set.jsonl."""
     settings = get_settings()
     target_dir = model_dir or Path(settings.model_dir)
-    bundle, report = run_full_evaluation(seed=seed, hard_set_path=hard_set)
+    bundle, report = run_full_evaluation(seed=seed, hard_set_path=hard_set, include_ablation=ablation)
     save_model_bundle(bundle, target_dir)
     report_path = target_dir / "evaluation_report.json"
     report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")

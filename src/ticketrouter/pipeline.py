@@ -1,9 +1,10 @@
-"""Group-aware splitting, feature pipeline, 4 classifiers, and verified persistence."""
+"""Group-aware splitting, feature pipeline, model selection, and verified persistence."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,8 @@ from sklearn.calibration import CalibratedClassifierCV
 from sklearn.dummy import DummyClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GroupKFold, cross_val_score
+from sklearn.metrics import f1_score
+from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.svm import LinearSVC
 
@@ -27,29 +29,30 @@ from ticketrouter.models import (
 )
 from ticketrouter.redaction import redact_pii
 
-MODEL_FORMAT_VERSION = "1.0.0"
+MODEL_FORMAT_VERSION = "2.0.0"
 
+# Frozen category-definition keyword baseline (derived from domain definitions, not test errors)
 _KEYWORD_RULES: dict[str, tuple[str, ...]] = {
     TicketCategory.SECURITY_INCIDENT.value: (
-        "leaked", "phishing", "xss", "takeover", "suspicious", "unauthorized", "breach", "token",
+        "security", "breach", "phishing", "xss", "vulnerability", "unauthorized", "ransomware", "compromised",
     ),
     TicketCategory.BILLING.value: (
-        "invoice", "charged", "refund", "billing", "payment", "receipt", "subscription", "prorate",
+        "billing", "invoice", "payment", "refund", "subscription", "charge", "charged", "tax",
     ),
     TicketCategory.TECHNICAL_ISSUE.value: (
-        "500", "crash", "crashes", "timeout", "latency", "webhook", "importerror", "blank", "bug",
+        "error", "bug", "crash", "crashes", "timeout", "latency", "outage", "api",
     ),
     TicketCategory.ACCOUNT_ACCESS.value: (
-        "2fa", "sso", "saml", "password", "unlock", "locked", "forbidden", "invitation", "login",
+        "account", "access", "login", "password", "sso", "2fa", "mfa", "locked",
     ),
     TicketCategory.SHIPPING_DELIVERY.value: (
-        "transit", "shipment", "parcel", "delivery", "customs", "tracking", "warehouse", "crushed",
+        "shipping", "delivery", "shipment", "parcel", "carrier", "tracking", "warehouse", "customs",
     ),
     TicketCategory.FEATURE_REQUEST.value: (
-        "dark theme", "roadmap", "would love", "could you add", "bulk csv", "slack digest", "feature",
+        "feature", "enhancement", "roadmap", "suggestion", "support", "add", "allow",
     ),
     TicketCategory.GENERAL_INQUIRY.value: (
-        "pricing", "soc 2", "support hours", "academic", "regions", "onboarding", "difference",
+        "inquiry", "question", "pricing", "compliance", "documentation", "hours", "residency",
     ),
 }
 
@@ -91,12 +94,11 @@ class GroupSplitData:
 def split_by_group(
     tickets: list[SyntheticTicket],
     seed: int = 42,
-    test_size: float = 0.25,
-    val_size: float = 0.20,
+    test_size: float = 0.20,
+    val_size: float = 0.25,
+    min_groups_per_class: int = 3,
 ) -> GroupSplitData:
-    """Split tickets strictly by group_id, stratified by each group's primary category."""
-    from collections import Counter
-
+    """Split tickets strictly by group_id, guaranteeing >= min_groups_per_class in every split."""
     rng = np.random.default_rng(seed)
     by_group: dict[str, list[SyntheticTicket]] = {}
     for t in tickets:
@@ -114,8 +116,12 @@ def split_by_group(
     for _cat, grp_ids in sorted(by_cat_group.items()):
         rng.shuffle(grp_ids)
         n = len(grp_ids)
-        n_test = max(1, int(round(n * test_size)))
-        n_val = max(1, int(round((n - n_test) * val_size)))
+        n_test = max(min_groups_per_class, int(round(n * test_size)))
+        n_val = max(min_groups_per_class, int(round((n - n_test) * val_size)))
+        if n - n_test - n_val < min_groups_per_class:
+            raise ValueError(
+                f"Category {_cat} has only {n} groups; cannot allocate >= {min_groups_per_class} per split"
+            )
         for g in grp_ids[:n_test]:
             test.extend(by_group[g])
         for g in grp_ids[n_test : n_test + n_val]:
@@ -127,23 +133,31 @@ def split_by_group(
     va_g = {t.group_id for t in val}
     te_g = {t.group_id for t in test}
     assert tr_g.isdisjoint(te_g) and va_g.isdisjoint(te_g) and tr_g.isdisjoint(va_g)
+
+    for split_name, split_items in (("train", train), ("val", val), ("test", test)):
+        for cat in TicketCategory:
+            cat_groups = {t.group_id for t in split_items if t.category == cat}
+            assert len(cat_groups) >= min_groups_per_class, (
+                f"{split_name} has only {len(cat_groups)} groups for {cat.value}"
+            )
+
     return GroupSplitData(train=train, val=val, test=test)
 
 
-def build_tfidf_union(mode: str = "word_char") -> FeatureUnion:
-    """Create TF-IDF feature extractor (word + char n-grams, word-only, or char-only)."""
+def build_tfidf_union(mode: str = "both") -> FeatureUnion:
+    """Create TF-IDF feature extractor: word(1,2), char_wb(2,5), or both."""
     word_vec = TfidfVectorizer(
         ngram_range=(1, 2),
         sublinear_tf=True,
         min_df=1,
-        max_features=8000,
+        max_features=10000,
     )
     char_vec = TfidfVectorizer(
         analyzer="char_wb",
-        ngram_range=(3, 5),
+        ngram_range=(2, 5),
         sublinear_tf=True,
         min_df=2,
-        max_features=12000,
+        max_features=15000,
     )
     if mode == "word":
         return FeatureUnion([("word", word_vec)])
@@ -156,104 +170,196 @@ def _redact_texts(tickets: list[SyntheticTicket]) -> list[str]:
     return [redact_pii(t.text).redacted_text for t in tickets]
 
 
+def _build_cv_fold_matrices(
+    fmode: str,
+    x_items: list[str],
+    y_items: np.ndarray,
+    groups: np.ndarray,
+    n_splits: int = 4,
+    n_repeats: int = 2,
+    seed: int = 42,
+) -> list[tuple[Any, np.ndarray, Any, np.ndarray]]:
+    """Fit TF-IDF on train fold only for each repeated GroupKFold split."""
+    rng = np.random.default_rng(seed)
+    unique_groups = np.unique(groups)
+    folds: list[tuple[Any, np.ndarray, Any, np.ndarray]] = []
+
+    for _ in range(n_repeats):
+        shuffled_groups = unique_groups.copy()
+        rng.shuffle(shuffled_groups)
+        group_remap = {g: idx for idx, g in enumerate(shuffled_groups)}
+        remapped = np.array([group_remap[g] for g in groups])
+        gkf = GroupKFold(n_splits=min(n_splits, len(unique_groups)))
+        for tr_idx, va_idx in gkf.split(x_items, y_items, groups=remapped):
+            vec = build_tfidf_union(fmode)
+            x_tr_mat = vec.fit_transform([x_items[i] for i in tr_idx])
+            x_va_mat = vec.transform([x_items[i] for i in va_idx])
+            folds.append((x_tr_mat, y_items[tr_idx], x_va_mat, y_items[va_idx]))
+    return folds
+
+
+def _eval_cached_folds_f1(
+    make_clf: Any,
+    folds: list[tuple[Any, np.ndarray, Any, np.ndarray]],
+    labels: list[str],
+) -> float:
+    scores: list[float] = []
+    for x_tr_mat, y_tr, x_va_mat, y_va in folds:
+        clf = make_clf()
+        clf.fit(x_tr_mat, y_tr)
+        preds = clf.predict(x_va_mat)
+        scores.append(float(f1_score(y_va, preds, labels=labels, average="macro", zero_division=0)))
+    return float(np.mean(scores))
+
+
 def train_models(
     split: GroupSplitData,
     seed: int = 42,
-    feature_mode: str = "word_char",
+    feature_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Fit all 4 category models + priority model on TRAIN only; tune on TRAIN/VAL only."""
+    """Select & fit models via repeated GroupKFold on train+val; threshold on val only."""
     x_train = _redact_texts(split.train)
-    y_train = [t.category.value for t in split.train]
+    y_train = np.array([t.category.value for t in split.train])
     g_train = np.array([t.group_id for t in split.train])
     y_train_pri = [t.priority.value for t in split.train]
 
     x_val = _redact_texts(split.val)
     y_val = np.array([t.category.value for t in split.val])
 
-    # 1. Majority baseline
+    x_tv = x_train + x_val
+    y_tv = np.concatenate([y_train, y_val])
+    g_tv = np.array([t.group_id for t in split.train] + [t.group_id for t in split.val])
+    labels = [c.value for c in TicketCategory]
+
+    # 1. Majority baseline (fit on train+val)
     dummy_model = DummyClassifier(strategy="most_frequent")
-    dummy_model.fit(x_train, y_train)
+    dummy_model.fit(x_tv, y_tv)
 
-    # 2. Keyword rule baseline
+    # 2. Frozen keyword-rule baseline
     keyword_model = KeywordRuleClassifier()
-    keyword_model.fit(x_train, y_train)
+    keyword_model.fit(x_tv, list(y_tv))
 
-    # 3. TF-IDF + LogisticRegression (group-CV C selection on TRAIN only)
-    best_c = 2.0
-    best_cv = -1.0
-    n_splits = min(3, len(set(g_train)))
-    gkf = GroupKFold(n_splits=n_splits)
-    for cand_c in (0.5, 1.0, 2.0, 4.0):
-        cand_pipe = Pipeline(
-            [
-                ("features", build_tfidf_union(feature_mode)),
-                ("clf", LogisticRegression(C=cand_c, max_iter=1000, random_state=seed)),
-            ]
-        )
-        scores = cross_val_score(
-            cand_pipe, x_train, y_train, groups=g_train, cv=gkf, scoring="f1_macro"
-        )
-        mean_score = float(np.mean(scores))
-        if mean_score > best_cv:
-            best_cv = mean_score
-            best_c = cand_c
+    # 3. Fixed pre-registered grid search via repeated GroupKFold on train+val only
+    feat_modes = (feature_mode,) if feature_mode is not None else ("word", "char", "both")
+    best_logreg_cfg: dict[str, Any] = {"feat": "both", "c": 1.0, "cw": None, "cv_f1": -1.0}
+    best_svc_cfg: dict[str, Any] = {"feat": "both", "c": 0.3, "cv_f1": -1.0}
 
-    logreg_pipe = Pipeline(
+    for fmode in feat_modes:
+        folds = _build_cv_fold_matrices(fmode, x_tv, y_tv, g_tv, seed=seed)
+        for cand_c in (0.3, 1.0, 3.0, 10.0):
+            for cw in (None, "balanced"):
+                cv_score = _eval_cached_folds_f1(
+                    lambda c=cand_c, w=cw: LogisticRegression(
+                        C=c, class_weight=w, max_iter=1000, random_state=seed
+                    ),
+                    folds,
+                    labels,
+                )
+                if cv_score > best_logreg_cfg["cv_f1"]:
+                    best_logreg_cfg = {"feat": fmode, "c": cand_c, "cw": cw, "cv_f1": cv_score}
+
+        for cand_c in (0.1, 0.3, 1.0):
+            cv_score = _eval_cached_folds_f1(
+                lambda c=cand_c: LinearSVC(C=c, random_state=seed),
+                folds,
+                labels,
+            )
+            if cv_score > best_svc_cfg["cv_f1"]:
+                best_svc_cfg = {"feat": fmode, "c": cand_c, "cv_f1": cv_score}
+
+    # Uncalibrated LogReg & Calibrated LogReg (group-disjoint calibration)
+    uncalibrated_logreg = Pipeline(
         [
-            ("features", build_tfidf_union(feature_mode)),
-            ("clf", LogisticRegression(C=best_c, max_iter=1000, random_state=seed)),
+            ("features", build_tfidf_union(best_logreg_cfg["feat"])),
+            (
+                "clf",
+                LogisticRegression(
+                    C=best_logreg_cfg["c"],
+                    class_weight=best_logreg_cfg["cw"],
+                    max_iter=1000,
+                    random_state=seed,
+                ),
+            ),
         ]
     )
-    logreg_pipe.fit(x_train, y_train)
+    uncalibrated_logreg.fit(x_tv, y_tv)
 
-    # 4. TF-IDF + Calibrated LinearSVC
-    svc_pipe = Pipeline(
+    # Group-disjoint calibration on train+val
+    gkf_cal = list(GroupKFold(n_splits=3).split(x_tv, y_tv, groups=g_tv))
+    calibrated_logreg = Pipeline(
         [
-            ("features", build_tfidf_union(feature_mode)),
+            ("features", build_tfidf_union(best_logreg_cfg["feat"])),
             (
                 "clf",
                 CalibratedClassifierCV(
-                    LinearSVC(C=1.0, random_state=seed),
-                    cv=min(3, len(set(y_train))),
+                    LogisticRegression(
+                        C=best_logreg_cfg["c"],
+                        class_weight=best_logreg_cfg["cw"],
+                        max_iter=1000,
+                        random_state=seed,
+                    ),
+                    cv=gkf_cal,
                     method="sigmoid",
                 ),
             ),
         ]
     )
-    svc_pipe.fit(x_train, y_train)
+    calibrated_logreg.fit(x_tv, y_tv)
 
-    # Priority model (TF-IDF + LogisticRegression)
-    priority_pipe = Pipeline(
+    # Group-disjoint Calibrated LinearSVC
+    calibrated_svc = Pipeline(
         [
-            ("features", build_tfidf_union(feature_mode)),
-            ("clf", LogisticRegression(C=2.0, max_iter=1000, random_state=seed)),
+            ("features", build_tfidf_union(best_svc_cfg["feat"])),
+            (
+                "clf",
+                CalibratedClassifierCV(
+                    LinearSVC(C=best_svc_cfg["c"], random_state=seed),
+                    cv=gkf_cal,
+                    method="sigmoid",
+                ),
+            ),
         ]
     )
-    priority_pipe.fit(x_train, y_train_pri)
+    calibrated_svc.fit(x_tv, y_tv)
 
-    # Choose best primary model + confidence threshold on VALIDATION only
-    candidates = {
-        "tfidf_logreg": logreg_pipe,
-        "tfidf_calibrated_svc": svc_pipe,
-    }
-    best_name = "tfidf_logreg"
-    best_val_acc = -1.0
-    for name, mdl in candidates.items():
-        preds = mdl.predict(x_val)
-        acc = float(np.mean(preds == y_val))
-        if acc > best_val_acc:
-            best_val_acc = acc
-            best_name = name
+    selected_name = (
+        "tfidf_logreg"
+        if best_logreg_cfg["cv_f1"] >= best_svc_cfg["cv_f1"]
+        else "tfidf_calibrated_svc"
+    )
 
-    primary = candidates[best_name]
-    val_probs = np.max(primary.predict_proba(x_val), axis=1)
-    val_correct = (primary.predict(x_val) == y_val).astype(float)
+    # Priority model (fit on train+val)
+    priority_pipe = Pipeline(
+        [
+            ("features", build_tfidf_union("both")),
+            ("clf", LogisticRegression(C=1.0, max_iter=1000, random_state=seed)),
+        ]
+    )
+    priority_pipe.fit(x_train + x_val, y_train_pri + [t.priority.value for t in split.val])
 
-    # Pick highest threshold in [0.35..0.75] that keeps accepted val accuracy >= 0.90
+    # Validation-only threshold selection (fit a temp model on TRAIN only to avoid val leakage)
+    val_selector_pipe = Pipeline(
+        [
+            ("features", build_tfidf_union(best_logreg_cfg["feat"])),
+            (
+                "clf",
+                LogisticRegression(
+                    C=best_logreg_cfg["c"],
+                    class_weight=best_logreg_cfg["cw"],
+                    max_iter=1000,
+                    random_state=seed,
+                ),
+            ),
+        ]
+    )
+    val_selector_pipe.fit(x_train, y_train)
+    val_probs = np.max(val_selector_pipe.predict_proba(x_val), axis=1)
+    val_correct = (val_selector_pipe.predict(x_val) == y_val).astype(float)
+
     selected_threshold = 0.50
-    for thr in np.linspace(0.75, 0.35, num=9):
+    for thr in np.linspace(0.80, 0.35, num=10):
         mask = val_probs >= thr
-        if int(mask.sum()) >= max(5, int(0.3 * len(x_val))) and float(np.mean(val_correct[mask])) >= 0.90:
+        if float(np.mean(mask)) >= 0.50 and float(np.mean(val_correct[mask])) >= 0.90:
             selected_threshold = round(float(thr), 2)
             break
 
@@ -261,15 +367,18 @@ def train_models(
         "models": {
             "dummy_majority": dummy_model,
             "keyword_rules": keyword_model,
-            "tfidf_logreg": logreg_pipe,
-            "tfidf_calibrated_svc": svc_pipe,
+            "tfidf_logreg": calibrated_logreg,
+            "tfidf_calibrated_svc": calibrated_svc,
         },
-        "selected_model_name": best_name,
+        "uncalibrated_logreg": uncalibrated_logreg,
+        "selected_model_name": selected_name,
         "priority_model": priority_pipe,
         "validation_threshold": selected_threshold,
-        "best_logreg_c": best_c,
+        "best_logreg_cfg": best_logreg_cfg,
+        "best_svc_cfg": best_svc_cfg,
         "seed": seed,
         "model_version": MODEL_FORMAT_VERSION,
+        "g_train_count": len(set(g_train)),
     }
 
 
@@ -293,6 +402,8 @@ def save_model_bundle(bundle: dict[str, Any], model_dir: Path) -> tuple[Path, Pa
         "model_version": bundle["model_version"],
         "selected_model_name": bundle["selected_model_name"],
         "validation_threshold": bundle["validation_threshold"],
+        "best_logreg_cfg": bundle["best_logreg_cfg"],
+        "best_svc_cfg": bundle["best_svc_cfg"],
         "seed": bundle["seed"],
         "sha256": digest,
         "synthetic": True,
