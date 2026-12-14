@@ -13,6 +13,12 @@
   - Low-confidence tickets (`< validation_threshold`) route to `human_review`, optionally consulting an `LLMProvider` (defaults to deterministic `MockLLMProvider` labelled `"mock, no LLM"`). Invalid or out-of-enum LLM outputs fall back to `human_review`.
 - **Untrusted Ticket Text**: Prompt-injection instructions inside tickets cannot alter enum-restricted teams/priorities or switch providers.
 
+## Evaluation Summary (`synthetic; author-written; not real-world accuracy`)
+
+- **Hard Set Final (`data/hard_set_final.jsonl`, 84 tickets — primary benchmark):** Selected `tfidf_calibrated_svc` achieves **`0.5907` macro-F1** (95% CI `[0.4649, 0.6903]`, Top-2 `0.8095`), compared to `tfidf_logreg` (`0.5718` `[0.4447, 0.6733]`), frozen `keyword_rules` (`0.2098`), and `dummy_majority` (`0.0357`).
+- **Held-Out Template Sanity Check (`n=168`, easy synthetic templates):** Both `tfidf_calibrated_svc` and `tfidf_logreg` achieve `0.9455` macro-F1 (`[0.7922, 0.9870]`) and agree on all `168/168` held-out predictions (`0` differences), while differing on `12/84` tickets on `hard_set_final`. Treat the held-out template score strictly as a sanity check on easy synthetic data.
+- **Human-Review Tradeoff (`tfidf_calibrated_svc` on `hard_set_final`):** Raising the confidence threshold from `0.40` (`83.33%` coverage, `64.29%` accuracy) to `0.60` (`47.62%` coverage, `82.50%` accuracy) or `0.70` (`27.38%` coverage, `91.30%` accuracy) routes uncertain tickets to `human_review`. See [Model Card](docs/model_card.md) for per-class F1 CIs and `hard_set_dev` error analysis.
+
 ## Setup & Startup Commands (Windows PowerShell)
 
 ```powershell
