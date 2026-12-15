@@ -18,8 +18,8 @@ from ticketrouter.pipeline import (
 
 
 def test_generator_and_training_determinism() -> None:
-    t1, m1 = generate_synthetic_dataset(seed=77, tickets_per_template=4)
-    t2, m2 = generate_synthetic_dataset(seed=77, tickets_per_template=4)
+    t1, m1 = generate_synthetic_dataset(seed=77, tickets_per_template=3)
+    t2, m2 = generate_synthetic_dataset(seed=77, tickets_per_template=3)
     assert m1 == m2
     assert [t.model_dump() for t in t1] == [t.model_dump() for t in t2]
 
@@ -45,7 +45,7 @@ def test_every_class_has_at_least_three_groups_per_split(split_name: str) -> Non
 
 
 def test_group_split_zero_overlap_and_train_only_vocabulary() -> None:
-    tickets, _ = generate_synthetic_dataset(seed=42, tickets_per_template=4)
+    tickets, _ = generate_synthetic_dataset(seed=42, tickets_per_template=3)
     split = split_by_group(tickets, seed=42)
 
     train_groups = {t.group_id for t in split.train}
@@ -66,7 +66,7 @@ def test_group_split_zero_overlap_and_train_only_vocabulary() -> None:
         priority=TicketPriority.LOW,
         target_team=TargetTeam.BILLING_OPS,
     )
-    bundle = train_models(split, seed=42)
+    bundle = train_models(split, seed=42, feature_mode="word")
     sel_name = bundle["selected_model_name"]
     word_vec = bundle["models"][sel_name].named_steps["features"].transformer_list[0][1]
     assert canary not in word_vec.vocabulary_
@@ -84,16 +84,14 @@ def test_group_split_zero_overlap_and_train_only_vocabulary() -> None:
     assert 0.0 <= sel_metrics.ece <= 1.0
 
 
-def test_save_load_roundtrip_and_hash_mismatch_refused(tmp_path: Path) -> None:
-    tickets, _ = generate_synthetic_dataset(seed=42, tickets_per_template=6)
-    split = split_by_group(tickets, seed=42)
-    bundle = train_models(split, seed=42)
-
-    save_model_bundle(bundle, tmp_path)
+def test_save_load_roundtrip_and_hash_mismatch_refused(
+    tmp_path: Path, session_bundle_small: dict
+) -> None:
+    save_model_bundle(session_bundle_small, tmp_path)
     reloaded = load_model_bundle(tmp_path)
 
     sample = "HTTP 500 error on /v2/sync"
-    r1 = classify_text(sample, bundle)
+    r1 = classify_text(sample, session_bundle_small)
     r2 = classify_text(sample, reloaded)
     assert r1.predicted_category == r2.predicted_category
     assert r1.confidence == r2.confidence

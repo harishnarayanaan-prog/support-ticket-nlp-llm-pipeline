@@ -30,6 +30,7 @@ ticketrouter = "ticketrouter.cli:app"
 pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["slow: marks full-size end-to-end regression tests"]
 
 [tool.ruff]
 target-version = "py311"

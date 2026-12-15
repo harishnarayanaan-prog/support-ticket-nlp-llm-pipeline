@@ -9,27 +9,15 @@ from typer.testing import CliRunner
 
 from ticketrouter.api import create_app
 from ticketrouter.cli import app as cli_app
-from ticketrouter.generator import generate_synthetic_dataset
-from ticketrouter.pipeline import save_model_bundle, split_by_group, train_models
 
 runner = CliRunner()
 
 
-@pytest.fixture(scope="module")
-def saved_model_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    m_dir = tmp_path_factory.mktemp("models")
-    tickets, _ = generate_synthetic_dataset(seed=42, tickets_per_template=6)
-    split = split_by_group(tickets, seed=42)
-    bundle = train_models(split, seed=42, feature_mode="word")
-    save_model_bundle(bundle, m_dir)
-    return m_dir
-
-
 def test_api_endpoints_cors_and_pii_safe_logs(
-    saved_model_dir: Path, caplog: pytest.LogCaptureFixture
+    session_saved_model_dir: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO)
-    app = create_app(model_dir=saved_model_dir)
+    app = create_app(model_dir=session_saved_model_dir)
     with TestClient(app) as client:
         h = client.get("/api/health", headers={"Origin": "http://localhost:5173"})
         assert h.status_code == 200
@@ -80,14 +68,25 @@ def test_api_endpoints_cors_and_pii_safe_logs(
     ],
 )
 def test_api_validation_and_size_limits(
-    saved_model_dir: Path, endpoint: str, payload: dict, expected_status: int
+    session_saved_model_dir: Path, endpoint: str, payload: dict, expected_status: int
 ) -> None:
-    app = create_app(model_dir=saved_model_dir)
+    app = create_app(model_dir=session_saved_model_dir)
     with TestClient(app) as client:
         resp = client.post(endpoint, json=payload)
         assert resp.status_code == expected_status
 
 
+def test_cli_classify_fast(session_saved_model_dir: Path, tmp_path: Path) -> None:
+    r_cls = runner.invoke(
+        cli_app, ["classify", "Charged twice", "--model-dir", str(session_saved_model_dir)]
+    )
+    assert r_cls.exit_code == 0
+
+    r_missing = runner.invoke(cli_app, ["classify", "hello", "--model-dir", str(tmp_path / "missing")])
+    assert r_missing.exit_code != 0
+
+
+@pytest.mark.slow
 def test_cli_commands_and_error_exits(tmp_path: Path) -> None:
     gen_file = tmp_path / "tickets.jsonl"
     m_dir = tmp_path / "models"

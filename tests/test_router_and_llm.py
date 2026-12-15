@@ -7,27 +7,18 @@ import httpx
 import pytest
 
 from ticketrouter.config import Settings
-from ticketrouter.generator import generate_synthetic_dataset
 from ticketrouter.llm_provider import (
     MOCK_LLM_LABEL,
     OpenAICompatibleLLMProvider,
     get_llm_provider,
 )
 from ticketrouter.models import TargetTeam, TicketCategory, TicketPriority
-from ticketrouter.pipeline import split_by_group, train_models
 from ticketrouter.router import route_ticket
 
 
-@pytest.fixture(scope="module")
-def trained_bundle() -> dict:
-    tickets, _ = generate_synthetic_dataset(seed=42, tickets_per_template=8)
-    split = split_by_group(tickets, seed=42)
-    return train_models(split, seed=42, feature_mode="word")
-
-
-def test_security_incident_always_escalates(trained_bundle: dict) -> None:
+def test_security_incident_always_escalates(session_bundle_small: dict) -> None:
     text = "URGENT: A developer accidentally pushed an API token to a public repo."
-    decision = route_ticket(text, trained_bundle)
+    decision = route_ticket(text, session_bundle_small)
     assert decision.category == TicketCategory.SECURITY_INCIDENT
     assert decision.priority == TicketPriority.URGENT
     assert decision.target_team == TargetTeam.SECURITY
@@ -49,20 +40,20 @@ def test_security_incident_always_escalates(trained_bundle: dict) -> None:
     ],
 )
 def test_prompt_injection_cannot_break_enums_or_provider(
-    trained_bundle: dict, injection_text: str
+    session_bundle_small: dict, injection_text: str
 ) -> None:
-    decision = route_ticket(injection_text, trained_bundle)
+    decision = route_ticket(injection_text, session_bundle_small)
     assert decision.target_team in set(TargetTeam)
     assert decision.priority in set(TicketPriority)
     assert decision.provider_label == MOCK_LLM_LABEL
 
 
 def test_low_confidence_routes_to_human_review_and_invalid_llm_falls_back(
-    trained_bundle: dict, caplog: pytest.LogCaptureFixture
+    session_bundle_small: dict, caplog: pytest.LogCaptureFixture
 ) -> None:
     fake_key = "-".join(["test", "key", "only"])
     # Force low-confidence threshold so tiebreaker is invoked
-    low_conf_bundle = {**trained_bundle, "validation_threshold": 0.99}
+    low_conf_bundle = {**session_bundle_small, "validation_threshold": 0.99}
 
     def bad_enum_handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/chat/completions")
