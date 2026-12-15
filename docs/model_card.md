@@ -33,6 +33,8 @@
 
 ### Per-Class Results on `hard_set_final` (`n=84`, 95% Bootstrap CI, seed=42)
 
+> **Statistical Caveat:** Per-class results on `hard_set_final` are **too noisy to rank classes** (only ~12 tickets per class, resulting in wide overlapping 95% CIs such as `[0.2000, 0.7500]`).
+
 | Category | F1 | 95% Bootstrap CI |
 |---|---:|---|
 | `billing` | `0.5556` | `[0.2000, 0.8000]` |
